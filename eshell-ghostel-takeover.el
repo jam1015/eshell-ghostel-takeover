@@ -91,6 +91,14 @@ Only matters when `cursor' is not in the triggers, or for the
 sequences that do not trigger a takeover (titles, charsets)."
   :type 'boolean)
 
+(defcustom eshell-ghostel-takeover-replay-limit 262144
+  "Most characters of earlier output to move into a takeover.
+When a program takes over because of cursor control (a REPL), what it
+printed before that, such as R's or Python's banner, moves from eshell
+into the terminal so the session reads as one.  Beyond this size it
+stays in eshell instead."
+  :type 'integer)
+
 (defcustom eshell-ghostel-takeover-buffer-name-format "*%s*"
   "Format for takeover buffer names; %s is the process name."
   :type 'string)
@@ -128,6 +136,9 @@ sequences that do not trigger a takeover (titles, charsets)."
 ;;   :egt-carry    a partial escape sequence held for the next chunk
 ;;   :egt-coding   the process coding systems before the takeover
 ;;   :egt-adjust   its `adjust-window-size-function' before the takeover
+;;   :egt-history  output shown in eshell so far, as received (or
+;;                 `overflow'), replayed when a `cursor' takeover starts
+;;   :egt-output-start  marker in eshell just before the output
 
 (defvar-local eshell-ghostel-takeover--force-next nil
   "Non-nil: the next process started in this eshell takes over at once.")
@@ -265,6 +276,32 @@ With KEEP-OUTPUT, copy the rendered terminal text into eshell."
           (setq best (cons kind (match-beginning 0))))))
     best))
 
+(defun eshell-ghostel-takeover--record (proc string)
+  "Add STRING, output of PROC shown in eshell, to its history."
+  (let ((history (process-get proc :egt-history)))
+    (unless (eq history 'overflow)
+      (setq history (concat history string))
+      (process-put proc :egt-history
+                   (if (> (length history) eshell-ghostel-takeover-replay-limit)
+                       'overflow
+                     history)))))
+
+(defun eshell-ghostel-takeover--take-history (proc)
+  "Remove PROC's earlier output from eshell and return it as received.
+Return nil, leaving eshell alone, when there is none or too much."
+  (let ((history (process-get proc :egt-history))
+        (start (process-get proc :egt-output-start))
+        (esh (process-buffer proc)))
+    (when (and (stringp history) (not (string-empty-p history))
+               (markerp start) (buffer-live-p esh)
+               (eq (marker-buffer start) esh))
+      (with-current-buffer esh
+        (let ((inhibit-read-only t))
+          (delete-region (min (1+ start) eshell-last-output-end)
+                         eshell-last-output-end)))
+      (process-put proc :egt-history nil)
+      history)))
+
 (defun eshell-ghostel-takeover--dispatch (orig proc string)
   "Route STRING, output of PROC, to eshell (via ORIG) or its terminal."
   (let ((buf (eshell-ghostel-takeover-buffer proc)))
@@ -285,19 +322,35 @@ With KEEP-OUTPUT, copy the rendered terminal text into eshell."
           (with-current-buffer buf
             (ghostel-write-output string)))
       ;; In eshell: look for a trigger, else show it (stripped) in eshell.
-      (let* ((string (eshell-ghostel-takeover--strip-echo proc string))
+      (let* ((raw string)
+             (string (eshell-ghostel-takeover--strip-echo proc string))
              (trigger (and (not (string-empty-p string))
                            (eshell-ghostel-takeover--trigger string))))
         (if (not trigger)
             (unless (string-empty-p string)
+              (eshell-ghostel-takeover--record proc raw)
               (funcall orig proc (eshell-ghostel-takeover--strip string)))
-          (let ((head (substring string 0 (cdr trigger)))
-                (tail (substring string (cdr trigger))))
-            (unless (string-empty-p head)
-              (funcall orig proc (eshell-ghostel-takeover--strip head)))
-            (if (eshell-ghostel-takeover--start proc (car trigger))
-                (eshell-ghostel-takeover--dispatch
-                 orig proc (encode-coding-string tail 'utf-8-unix))
+          (let* ((kind (car trigger))
+                 (tail (substring string (cdr trigger)))
+                 ;; Everything before the trigger, echo included.
+                 (head (substring raw 0 (- (length raw) (length tail))))
+                 (replay (and (eq kind 'cursor)
+                              (fboundp 'ghostel--new)
+                              (progn (eshell-ghostel-takeover--record proc head)
+                                     (eshell-ghostel-takeover--take-history
+                                      proc)))))
+            (unless (or replay (string-empty-p head))
+              (funcall orig proc (eshell-ghostel-takeover--strip
+                                  (substring string 0 (cdr trigger)))))
+            (if-let* ((buf (eshell-ghostel-takeover--start proc kind)))
+                (progn
+                  ;; A REPL's banner etc. belongs on the terminal too.
+                  (when replay
+                    (with-current-buffer buf
+                      (ghostel-write-output
+                       (encode-coding-string replay 'utf-8-unix))))
+                  (eshell-ghostel-takeover--dispatch
+                   orig proc (encode-coding-string tail 'utf-8-unix)))
               ;; No native module: degrade to plain eshell output.
               (funcall orig proc (eshell-ghostel-takeover--strip tail)))))))))
 
@@ -438,6 +491,16 @@ resulting process is then watched for takeover triggers."
 NAME is the command's name, used for the takeover buffer."
   (when (and (processp proc) name)
     (process-put proc :egt-name name))
+  (when (and (processp proc) (buffer-live-p (process-buffer proc)))
+    (with-current-buffer (process-buffer proc)
+      (when (and (derived-mode-p 'eshell-mode)
+                 (markerp eshell-last-output-end))
+        ;; On the character before the output: eshell inserts with
+        ;; `insert-before-markers', which would push a marker at the
+        ;; output's start past the output.
+        (process-put proc :egt-output-start
+                     (copy-marker (max (point-min)
+                                       (1- eshell-last-output-end)))))))
   (when (and (processp proc)
              (process-tty-name proc)    ; stdout is a pty, not a pipe
              (eq (process-filter proc) #'eshell-interactive-process-filter))
