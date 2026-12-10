@@ -187,11 +187,15 @@ Return the takeover buffer, or nil when ghostel cannot be used."
          :send (lambda (bytes) (eshell-ghostel-takeover--send proc bytes))
          :resize (lambda (size) (eshell-ghostel-takeover--resize proc size)))
         (setq eshell-ghostel-takeover--process proc)
+        ;; A terminal screen; line numbers would only misalign it.
+        (when (bound-and-true-p display-line-numbers-mode)
+          (display-line-numbers-mode -1))
         (add-hook 'kill-buffer-hook #'eshell-ghostel-takeover--on-kill nil t)
         (let ((size (ghostel-terminal-size)))
           (set-process-window-size proc (cdr size) (car size))))
       (process-put proc :egt-buffer buf)
       (process-put proc :egt-kind kind)
+      (process-put proc :egt-echo nil)
       buf)))
 
 (defun eshell-ghostel-takeover--restore-process (proc)
@@ -281,9 +285,12 @@ With KEEP-OUTPUT, copy the rendered terminal text into eshell."
           (with-current-buffer buf
             (ghostel-write-output string)))
       ;; In eshell: look for a trigger, else show it (stripped) in eshell.
-      (let ((trigger (eshell-ghostel-takeover--trigger string)))
+      (let* ((string (eshell-ghostel-takeover--strip-echo proc string))
+             (trigger (and (not (string-empty-p string))
+                           (eshell-ghostel-takeover--trigger string))))
         (if (not trigger)
-            (funcall orig proc (eshell-ghostel-takeover--strip string))
+            (unless (string-empty-p string)
+              (funcall orig proc (eshell-ghostel-takeover--strip string)))
           (let ((head (substring string 0 (cdr trigger)))
                 (tail (substring string (cdr trigger))))
             (unless (string-empty-p head)
@@ -324,12 +331,83 @@ chunk, so triggers split across reads are still seen."
 ;;;; Hooking into eshell
 
 (defconst eshell-ghostel-takeover--wrapper
-  "stty onlcr <&1 2>/dev/null; exec \"$0\" \"$@\""
+  "stty onlcr echo <&1 2>/dev/null; exec \"$0\" \"$@\""
   "Shell script run in front of each interactive command.
-Emacs creates ptys with output newline translation (ONLCR) off, so a
-program's bare LF would not return to column 0 in a real terminal.
-This turns it on, as any terminal emulator's pty has it, then execs
-the command.  Eshell already folds the resulting CRLF back to LF.")
+Emacs creates ptys the way comint wants them, unlike a terminal
+emulator's, and this restores two settings before exec'ing the
+command:
+
+ONLCR  without it a program's bare LF would not return to column 0
+       in ghostel.  Eshell already folds the CRLF back to LF.
+ECHO   readline only echoes what you type if the terminal echoed
+       when it started; without it, typing into R, bash, gdb ...
+       shows nothing.  Echo of input eshell itself sent is removed
+       again (see `eshell-ghostel-takeover--strip-echo').")
+
+(defconst eshell-ghostel-takeover--interpreters
+  '("sh" "bash" "dash" "zsh" "env")
+  "Interpreters eshell puts in front of scripts.
+A takeover buffer is named after the script, not the interpreter.")
+
+(defun eshell-ghostel-takeover--command-name (command args)
+  "Name for the takeover buffer of COMMAND run with ARGS."
+  (let ((name (file-name-nondirectory command)))
+    (if (and (member name eshell-ghostel-takeover--interpreters)
+             (stringp (car args))
+             (file-name-absolute-p (car args)))
+        (file-name-nondirectory (car args))
+      name)))
+
+;;;; Echo of eshell's own input
+;;
+;; With ECHO on, input eshell sends to a program that stays in eshell
+;; (`read', `cat', a y/n prompt) comes back as output, after eshell
+;; already shows it.  The sent text is remembered and matching output
+;; dropped.  During a takeover nothing is remembered: there the echo
+;; is the only display of what was typed.
+
+(defun eshell-ghostel-takeover--note-sent (proc string)
+  "Remember STRING, sent to PROC, as echo to expect."
+  (when (and (processp proc)
+             (process-get proc :egt-echoes)
+             (not (process-get proc :egt-buffer))
+             (stringp string))
+    (process-put proc :egt-echo
+                 (concat (process-get proc :egt-echo) string))))
+
+(defun eshell-ghostel-takeover--before-send-string (proc string)
+  "Before `process-send-string' of STRING to PROC."
+  (eshell-ghostel-takeover--note-sent proc string))
+
+(defun eshell-ghostel-takeover--before-send-region (proc start end)
+  "Before `process-send-region' of START..END to PROC."
+  (when (and (processp proc) (process-get proc :egt-echoes))
+    (eshell-ghostel-takeover--note-sent
+     proc (buffer-substring-no-properties start end))))
+
+(defun eshell-ghostel-takeover--strip-echo (proc string)
+  "Return STRING, output of PROC, without the echo PROC is expected to give."
+  (let ((expect (process-get proc :egt-echo)))
+    (if (not expect)
+        string
+      (let ((i 0) (j 0) (n (length string)) (m (length expect)))
+        (while (and (< i n) (< j m)
+                    (cond ((eq (aref string i) (aref expect j))
+                           (setq i (1+ i) j (1+ j)))
+                          ;; The terminal echoes LF as CRLF.
+                          ((and (eq (aref string i) ?\r)
+                                (eq (aref expect j) ?\n))
+                           (setq i (1+ i)))))
+          nil)
+        (cond ((>= j m)                 ; all of it echoed
+               (process-put proc :egt-echo nil)
+               (substring string i))
+              ((>= i n)                 ; echoed so far; more to come
+               (process-put proc :egt-echo (substring expect j))
+               "")
+              (t                        ; not an echo (e.g. a password)
+               (process-put proc :egt-echo nil)
+               string))))))
 
 (defun eshell-ghostel-takeover--gather (orig command args)
   "Around `eshell-gather-process-output' (ORIG) for COMMAND and ARGS.
@@ -341,11 +419,19 @@ resulting process is then watched for takeover triggers."
                    (file-executable-p "/bin/sh"))))
     (eshell-ghostel-takeover--setup
      (if wrap
-         (funcall orig "/bin/sh"
-                  (append (list "-c" eshell-ghostel-takeover--wrapper command)
-                          args))
+         ;; TERM is set here, not only in the buffer's environment, so
+         ;; it holds whatever order eshell's setup hooks ran in.
+         (let ((process-environment
+                (cons (concat "TERM=" eshell-ghostel-takeover-term)
+                      process-environment)))
+           (let ((proc (funcall orig "/bin/sh"
+                                (append (list "-c" eshell-ghostel-takeover--wrapper
+                                              command)
+                                        args))))
+             (when (processp proc) (process-put proc :egt-echoes t))
+             proc))
        (funcall orig command args))
-     (file-name-nondirectory command))))
+     (eshell-ghostel-takeover--command-name command args))))
 
 (defun eshell-ghostel-takeover--setup (proc &optional name)
   "Watch PROC, just made by `eshell-gather-process-output'; return it.
@@ -403,6 +489,10 @@ See the commentary of `eshell-ghostel-takeover' for details."
           (ghostel--load-module t))     ; offers to install it
         (advice-add 'eshell-gather-process-output :around
                     #'eshell-ghostel-takeover--gather)
+        (advice-add 'process-send-string :before
+                    #'eshell-ghostel-takeover--before-send-string)
+        (advice-add 'process-send-region :before
+                    #'eshell-ghostel-takeover--before-send-region)
         ;; `tui' replaces itself with the real command, which eshell
         ;; only allows for commands it evaluates the slow way.
         (with-eval-after-load 'esh-cmd
@@ -423,6 +513,10 @@ See the commentary of `eshell-ghostel-takeover' for details."
               eshell-visual-options nil))
     (advice-remove 'eshell-gather-process-output
                    #'eshell-ghostel-takeover--gather)
+    (advice-remove 'process-send-string
+                   #'eshell-ghostel-takeover--before-send-string)
+    (advice-remove 'process-send-region
+                   #'eshell-ghostel-takeover--before-send-region)
     (remove-hook 'eshell-mode-hook #'eshell-ghostel-takeover--setup-environment)
     (when eshell-ghostel-takeover--saved-visual
       (pcase-let ((`(,cmds ,subs ,opts) eshell-ghostel-takeover--saved-visual))
